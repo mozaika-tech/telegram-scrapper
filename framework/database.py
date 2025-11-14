@@ -210,6 +210,23 @@ async def update_schedule_next_run(
         await conn.execute(query, schedule_id, str(interval_minutes))
 
 
+async def disable_schedule(pool: asyncpg.Pool, schedule_id: int) -> None:
+    """
+    Disable a schedule (stops it from running).
+
+    Args:
+        pool: Database connection pool
+        schedule_id: Schedule ID
+    """
+    query = """
+        UPDATE scrape_schedules
+        SET enabled = false
+        WHERE id = $1
+    """
+    async with pool.acquire() as conn:
+        await conn.execute(query, schedule_id)
+
+
 async def update_source_last_scraped(pool: asyncpg.Pool, source_id: int) -> None:
     """
     Update the last_scraped_at timestamp for a source.

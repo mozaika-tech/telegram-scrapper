@@ -39,3 +39,4 @@ class ScrapeResult:
     cursor: Dict[str, Any]  # Next position to resume from
     source_meta: Dict[str, Any]  # Metadata about the source (channel info, etc.)
     error: Optional[str] = None
+    is_complete: bool = False  # True when date_range scraping is complete

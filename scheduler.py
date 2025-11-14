@@ -141,7 +141,15 @@ async def run_single_scrape(
                 f"sent {sent_count} to SQS"
             )
 
-        await database.update_schedule_next_run(pool, schedule_id, interval_minutes)
+        # Check if date_range scraping is complete
+        if result.is_complete:
+            logger.info(
+                f"Date-range scraping complete for {source_type}:{source_identifier}, "
+                f"disabling schedule {schedule_id}"
+            )
+            await database.disable_schedule(pool, schedule_id)
+        else:
+            await database.update_schedule_next_run(pool, schedule_id, interval_minutes)
 
     except Exception as e:
         logger.exception(f"Error running scrape for {source_type}:{source_identifier}")

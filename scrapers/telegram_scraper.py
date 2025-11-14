@@ -281,6 +281,7 @@ class TelegramScraper(BaseScraper):
                 reverse = True
 
             messages: List[Message] = []
+            reached_date_to = False
             logger.info(f"Fetching messages with offset_id={offset_id}, reverse={reverse}, limit={limit}")
 
             async for message in self.client.iter_messages(
@@ -298,6 +299,7 @@ class TelegramScraper(BaseScraper):
 
                         if msg_date > date_to:
                             logger.info(f"Reached date_to, stopping at message {message.id}")
+                            reached_date_to = True
                             break
 
                     messages.append(message)
@@ -365,12 +367,20 @@ class TelegramScraper(BaseScraper):
                 ]
             }
 
+            # Determine if date_range scraping is complete
+            is_complete = False
+            if date_to and reached_date_to and len(messages) == 0:
+                # Reached date_to and no more messages to process
+                is_complete = True
+                logger.info("Date range scraping complete - no more messages to fetch")
+
             return ScrapeResult(
                 fetched_count=len(filtered_messages),
                 messages=scraped_messages,
                 cursor=new_cursor,
                 source_meta=source_meta,
-                error=None
+                error=None,
+                is_complete=is_complete
             )
 
         except FloodWaitError as e:
