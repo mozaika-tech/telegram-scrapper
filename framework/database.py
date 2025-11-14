@@ -223,143 +223,68 @@ async def update_source_last_scraped(pool: asyncpg.Pool, source_id: int) -> None
         await conn.execute(query, source_id)
 
 
-async def insert_messages_to_outbox(
+async def filter_unsent_messages(
     pool: asyncpg.Pool,
     source_id: int,
-    run_id: int,
     messages: List[Dict[str, Any]]
-) -> int:
+) -> List[Dict[str, Any]]:
     """
-    Insert messages directly to outbox table with status='pending'.
-    Uses ON CONFLICT to ensure idempotency (skip duplicates by external_id).
+    Filter messages to only include those not yet sent to SQS.
+    Uses sent_messages table for deduplication.
 
     Args:
         pool: Database connection pool
         source_id: Source ID
-        run_id: Run ID
-        messages: List of message dictionaries with keys:
-                  external_id, text, posted_at, author, metadata
+        messages: List of message dictionaries with 'external_id' key
 
     Returns:
-        Number of new messages inserted
+        List of messages that haven't been sent yet
     """
     if not messages:
-        return 0
+        return []
+
+    external_ids = [msg['external_id'] for msg in messages]
+
+    query = """
+        SELECT external_id
+        FROM sent_messages
+        WHERE source_id = $1 AND external_id = ANY($2::text[])
+    """
+
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(query, source_id, external_ids)
+        sent_ids = {row['external_id'] for row in rows}
+
+        return [msg for msg in messages if msg['external_id'] not in sent_ids]
+
+
+async def mark_messages_sent(
+    pool: asyncpg.Pool,
+    source_id: int,
+    external_ids: List[str]
+) -> None:
+    """
+    Mark messages as sent in the deduplication table using batch insert.
+
+    Args:
+        pool: Database connection pool
+        source_id: Source ID
+        external_ids: List of external message IDs
+    """
+    if not external_ids:
+        return
+
+    query = """
+        INSERT INTO sent_messages (source_id, external_id, sent_at)
+        VALUES ($1, $2, NOW())
+        ON CONFLICT (source_id, external_id) DO NOTHING
+    """
 
     async with pool.acquire() as conn:
         async with conn.transaction():
-            inserted_count = 0
+            # Use executemany for batch insert (more efficient than loop)
+            await conn.executemany(
+                query,
+                [(source_id, external_id) for external_id in external_ids]
+            )
 
-            for msg in messages:
-                # Insert directly to outbox (ignore duplicates by source_id + external_id)
-                query = """
-                    INSERT INTO outbox (
-                        source_id, run_id, external_id, text, posted_at, author, metadata, status
-                    )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending')
-                    ON CONFLICT (source_id, external_id) DO NOTHING
-                    RETURNING id
-                """
-                row = await conn.fetchrow(
-                    query,
-                    source_id,
-                    run_id,
-                    msg['external_id'],
-                    msg['text'],
-                    msg['posted_at'],
-                    msg.get('author'),
-                    msg.get('metadata', {})
-                )
-
-                if row:
-                    inserted_count += 1
-
-            return inserted_count
-
-
-async def get_pending_outbox_messages(pool: asyncpg.Pool, limit: int = 100) -> List[Dict[str, Any]]:
-    """
-    Get pending outbox messages for SQS delivery.
-
-    Args:
-        pool: Database connection pool
-        limit: Maximum number of messages to retrieve
-
-    Returns:
-        List of outbox records with message content
-    """
-    query = """
-        SELECT
-            id,
-            source_id,
-            external_id,
-            text,
-            posted_at,
-            author,
-            metadata,
-            retry_count,
-            max_retries
-        FROM outbox
-        WHERE status IN ('pending', 'failed')
-          AND retry_count < max_retries
-        ORDER BY created_at ASC
-        LIMIT $1
-    """
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(query, limit)
-        return [dict(row) for row in rows]
-
-
-async def mark_outbox_processing(pool: asyncpg.Pool, outbox_id: int) -> None:
-    """
-    Mark an outbox entry as processing.
-
-    Args:
-        pool: Database connection pool
-        outbox_id: Outbox entry ID
-    """
-    query = """
-        UPDATE outbox
-        SET status = 'processing', processed_at = NOW()
-        WHERE id = $1
-    """
-    async with pool.acquire() as conn:
-        await conn.execute(query, outbox_id)
-
-
-async def mark_outbox_sent(pool: asyncpg.Pool, outbox_id: int) -> None:
-    """
-    Mark an outbox entry as successfully sent to SQS.
-
-    Args:
-        pool: Database connection pool
-        outbox_id: Outbox entry ID
-    """
-    query = """
-        UPDATE outbox
-        SET status = 'sent', sent_at = NOW()
-        WHERE id = $1
-    """
-    async with pool.acquire() as conn:
-        await conn.execute(query, outbox_id)
-
-
-async def mark_outbox_failed(pool: asyncpg.Pool, outbox_id: int, error_message: str) -> None:
-    """
-    Mark an outbox entry as failed and increment retry count.
-
-    Args:
-        pool: Database connection pool
-        outbox_id: Outbox entry ID
-        error_message: Error message
-    """
-    query = """
-        UPDATE outbox
-        SET status = 'failed',
-            retry_count = retry_count + 1,
-            last_error = $2,
-            processed_at = NOW()
-        WHERE id = $1
-    """
-    async with pool.acquire() as conn:
-        await conn.execute(query, outbox_id, error_message)

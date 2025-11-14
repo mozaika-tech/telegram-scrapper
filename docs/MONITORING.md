@@ -8,25 +8,31 @@ FROM scrape_runs
 ORDER BY started_at DESC LIMIT 10;
 ```
 
-## Check Messages
+## Check Sent Messages
 
 ```sql
-SELECT o.external_id, o.posted_at, o.text, o.status, s.source_identifier
-FROM outbox o
-JOIN sources s ON o.source_id = s.id
-ORDER BY o.posted_at DESC LIMIT 20;
+SELECT sm.external_id, sm.sent_at, s.source_identifier
+FROM sent_messages sm
+JOIN sources s ON sm.source_id = s.id
+ORDER BY sm.sent_at DESC LIMIT 20;
 ```
 
-## Check Outbox Status
+## Check Message Delivery Stats
 
 ```sql
-SELECT status, COUNT(*) FROM outbox GROUP BY status;
+-- Count sent messages per source
+SELECT s.source_identifier, COUNT(*) as sent_count
+FROM sent_messages sm
+JOIN sources s ON sm.source_id = s.id
+GROUP BY s.source_identifier
+ORDER BY sent_count DESC;
 
--- View failed deliveries
-SELECT external_id, text, retry_count, last_error, posted_at
-FROM outbox
-WHERE status = 'failed'
-ORDER BY created_at DESC;
+-- Recent message delivery activity
+SELECT DATE_TRUNC('hour', sent_at) as hour, COUNT(*) as messages_sent
+FROM sent_messages
+WHERE sent_at > NOW() - INTERVAL '24 hours'
+GROUP BY hour
+ORDER BY hour DESC;
 ```
 
 ## Check Cursor Position

@@ -10,7 +10,6 @@ from dotenv import load_dotenv
 
 from framework.database import create_pool
 from scheduler import run_scheduler
-from outbox_processor import OutboxProcessor
 
 
 # Configure logging
@@ -76,15 +75,9 @@ async def main() -> None:
             lambda s=sig: asyncio.create_task(shutdown(s))
         )
 
-    # Initialize outbox processor
-    outbox_processor = OutboxProcessor(pool)
-
-    # Start scheduler and outbox processor concurrently
+    # Start scheduler
     try:
-        await asyncio.gather(
-            run_scheduler(pool),
-            outbox_processor.run_processor()
-        )
+        await run_scheduler(pool)
     except asyncio.CancelledError:
         logger.info("Main tasks cancelled")
     except Exception as e:

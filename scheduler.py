@@ -2,16 +2,28 @@
 
 import asyncio
 import logging
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 import asyncpg
 
 from framework import database
 from framework.models import SourceType, RunStatus
+from framework.sqs import SQSClient
 from scrapers.registry import get_scraper
 
 
 logger = logging.getLogger(__name__)
+
+# Global SQS client (initialized once)
+_sqs_client: Optional[SQSClient] = None
+
+
+def get_sqs_client() -> SQSClient:
+    """Get or create the global SQS client."""
+    global _sqs_client
+    if _sqs_client is None:
+        _sqs_client = SQSClient()
+    return _sqs_client
 
 
 async def run_single_scrape(
@@ -63,23 +75,55 @@ async def run_single_scrape(
                 result.fetched_count, result.error, result.source_meta
             )
         else:
-            messages_to_insert = []
+            # Convert scraped messages to dictionary format
+            messages_to_send = []
             for msg in result.messages:
-                messages_to_insert.append({
+                messages_to_send.append({
+                    'source_id': source_id,
+                    'run_id': run_id,
                     'external_id': msg.external_id,
                     'text': msg.text,
-                    'posted_at': msg.posted_at,
+                    'posted_at': msg.posted_at.isoformat() if msg.posted_at else None,
                     'author': msg.author,
                     'metadata': msg.metadata
                 })
 
-            inserted_count = await database.insert_messages_to_outbox(
-                pool, source_id, run_id, messages_to_insert
+            # Filter out messages already sent (deduplication)
+            unsent_messages = await database.filter_unsent_messages(
+                pool, source_id, messages_to_send
             )
 
+            sent_count = 0
+            failed_count = 0
+
+            if unsent_messages:
+                # Send messages to SQS in batch with retry
+                sqs_client = get_sqs_client()
+                successful_ids, failed_ids = await sqs_client.send_messages_batch(
+                    unsent_messages,
+                    max_retries=3,
+                    base_delay=1.0
+                )
+
+                sent_count = len(successful_ids)
+                failed_count = len(failed_ids)
+
+                # Mark successfully sent messages in deduplication table
+                if successful_ids:
+                    await database.mark_messages_sent(pool, source_id, successful_ids)
+
+                if failed_ids:
+                    logger.error(
+                        f"Failed to send {failed_count} messages to SQS after retries: "
+                        f"{failed_ids}"
+                    )
+
+            duplicates_skipped = result.fetched_count - len(unsent_messages)
+
             logger.info(
-                f"Inserted {inserted_count} messages (fetched {result.fetched_count}, "
-                f"{result.fetched_count - inserted_count} duplicates skipped)"
+                f"Sent {sent_count} messages to SQS, {failed_count} failed, "
+                f"{duplicates_skipped} duplicates skipped "
+                f"(fetched {result.fetched_count} total)"
             )
 
             if result.cursor:
@@ -87,14 +131,14 @@ async def run_single_scrape(
 
             await database.complete_run(
                 pool, run_id, RunStatus.COMPLETED.value,
-                inserted_count, None, result.source_meta
+                result.fetched_count, None, result.source_meta
             )
 
             await database.update_source_last_scraped(pool, source_id)
 
             logger.info(
                 f"Completed scrape run {run_id}: fetched {result.fetched_count} messages, "
-                f"inserted {inserted_count} new messages"
+                f"sent {sent_count} to SQS"
             )
 
         await database.update_schedule_next_run(pool, schedule_id, interval_minutes)

@@ -1,7 +1,7 @@
 # Generic Scraper Framework
 *here is only telegram specific stuff, idk wether make sence to keep separate project
 
-A production-ready scraping framework that collects messages from various sources (Telegram, Instagram, etc.) and reliably delivers them to SQS using the transactional outbox pattern.
+A production-ready scraping framework that collects messages from various sources (Telegram, Instagram, etc.) and reliably delivers them to SQS with retry logic.
 
 ## Architecture
 
@@ -39,27 +39,14 @@ A production-ready scraping framework that collects messages from various source
 │  │              PostgreSQL Database                        │   │
 │  ├────────────────────────────────────────────────────────┤   │
 │  │ sources            scrape_schedules    scrape_runs     │   │
-│  │ source_cursors                                          │   │
-│  │ ┌──────────────────────────────────────────────────┐   │   │
-│  │ │          outbox (Messages + Delivery Status)     │   │   │
-│  │ │  - stores message content (text, metadata, etc.) │   │   │
-│  │ │  - tracks delivery status (pending/sent/failed)  │   │   │
-│  │ │  - guarantees at-least-once delivery to SQS      │   │   │
-│  │ └──────────────────────────────────────────────────┘   │   │
-│  └───────────────────────┬────────────────────────────────┘   │
-│                          │                                     │
-│                          v                                     │
-│  ┌──────────────────────────────────┐                         │
-│  │    Outbox Processor (10s loop)   │                         │
-│  │  - reads pending outbox entries  │                         │
-│  │  - sends to SQS                  │                         │
-│  │  - marks as sent/failed          │                         │
-│  │  - retries on failure            │                         │
-│  └────────────────┬─────────────────┘                         │
-│                   │                                            │
-└───────────────────┼────────────────────────────────────────────┘
-                    │
-                    v
+│  │ source_cursors     sent_messages (deduplication)       │   │
+│  └────────────────────────────────────────────────────────┘   │
+│                                                                │
+│  Messages sent directly to SQS with exponential backoff retry │
+│                                                                │
+└────────────────────────────┬───────────────────────────────────┘
+                             │
+                             v
               ┌──────────┐
               │   SQS    │
               └──────────┘
@@ -78,25 +65,14 @@ This allows adding new sources without modifying the core framework.
 - **Scheduler** monitors `scrape_schedules` table and triggers scrapers at configured intervals
 - **Scrapers** fetch messages from sources (e.g., Telegram channels) using source-specific APIs
 - **Cursor management** tracks the last processed message, allowing resumption from where it left off
-- **Deduplication** ensures the same message isn't stored twice (by `source_id` + `external_id`)
+- **Deduplication** ensures the same message isn't sent twice (by `source_id` + `external_id`)
 
-### 3. Transactional Outbox Pattern
-Why we use it: Direct SQS delivery during scraping can fail due to network issues. The outbox pattern ensures reliable delivery:
-
-**Single Table for Messages + Delivery:**
-```python
-# Scraper writes message directly to outbox table with status='pending'
-INSERT INTO outbox (source_id, external_id, text, ..., status)
-VALUES (..., 'pending')
-ON CONFLICT (source_id, external_id) DO NOTHING;  # Idempotency
-```
-
-**Separate Processor:**
-- Runs independently from scrapers
-- Reads `outbox` entries with `status = 'pending'`
-- Sends to SQS and marks as `sent`
-- On failure: retries with exponential backoff
-- Guarantees: at-least-once delivery (messages never lost)
+### 3. Message Delivery
+Messages are sent directly to SQS with robust retry logic:
+- **Exponential backoff**: Retries with increasing delays (1s, 2s, 4s, ...)
+- **Bounded retries**: Maximum 3 retry attempts per message
+- **Deduplication**: `sent_messages` table tracks successfully sent messages
+- **At-least-once delivery**: Messages are only marked as sent after successful SQS delivery
 
 ### 4. Date Range Scraping
 Supports two modes:
@@ -107,14 +83,14 @@ Supports two modes:
 
 ```
 telegram-scraper/
-├── main.py                      # Entry point (scheduler + outbox processor)
+├── main.py                      # Entry point (runs scheduler)
 ├── scheduler.py                 # Scheduler implementation
-├── outbox_processor.py          # SQS delivery processor
 ├── schema.sql                   # Database schema
 ├── framework/                   # Generic framework
 │   ├── models.py                # Data models
 │   ├── base_scraper.py          # Abstract scraper interface
-│   └── database.py              # Database operations
+│   ├── database.py              # Database operations
+│   └── sqs.py                   # SQS client with retry logic
 ├── scrapers/                    # Scraper implementations
 │   ├── registry.py              # Scraper registry
 │   └── telegram_scraper.py      # Telegram implementation
@@ -228,13 +204,42 @@ python main.py
 
 First run will prompt for Telegram authentication (phone number + verification code). After that, a session file is created for subsequent runs.
 
-The application runs two concurrent processes:
-- **Scheduler**: Checks schedules every 30s and triggers scrapers
-- **Outbox Processor**: Processes outbox entries every 10s and sends to SQS
+The scheduler checks for due schedules every 30s and triggers scrapers, which send messages directly to SQS with exponential backoff retry.
+
+## Testing
+
+The project has comprehensive test coverage with two types of tests:
+
+### Unit Tests (Fast - No Docker)
+Test individual components in isolation with mocks:
+```bash
+pytest tests/unit/ -v  # 28 tests, ~1-2 seconds
+```
+
+**Coverage:**
+- SQS batch sending logic (6 tests)
+- Database batch operations (7 tests)
+- Telegram scraper component (15 tests)
+
+### Functional Tests (Requires Docker)
+Test complete business flows end-to-end with real infrastructure:
+```bash
+pytest tests/functional/ -v  # 5 tests, ~4-6 seconds
+```
+
+**Coverage:**
+- Complete scraper → transform → SQS flow
+- Batch sending with 25+ messages
+- Idempotency and deduplication
+- Error handling and retries
+
+**Total: 33 tests, all passing ✅**
+
+See **[Testing Guide](docs/TESTING.md)** for detailed instructions.
 
 ## Further Documentation
 
 - **[Telegram Setup Guide](docs/TELEGRAM_SETUP.md)** - Complete Telegram scraper configuration guide
-- **[Testing Guide](docs/TESTING.md)** - Unit and integration testing with examples
+- **[Testing Guide](docs/TESTING.md)** - Comprehensive testing guide with examples
 - **[Monitoring Guide](docs/MONITORING.md)** - Query scraped data, manage sources, and troubleshoot issues
 - **[Adding New Scrapers](docs/ADDING_SCRAPER.md)** - How to implement scrapers for new sources

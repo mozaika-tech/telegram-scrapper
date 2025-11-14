@@ -67,12 +67,11 @@ async def db_pool(database_url: str) -> AsyncGenerator[asyncpg.Pool, None]:
     async with pool.acquire() as conn:
         # Drop all tables and types for clean schema creation
         await conn.execute("""
-            DROP TABLE IF EXISTS outbox CASCADE;
+            DROP TABLE IF EXISTS sent_messages CASCADE;
             DROP TABLE IF EXISTS source_cursors CASCADE;
             DROP TABLE IF EXISTS scrape_runs CASCADE;
             DROP TABLE IF EXISTS scrape_schedules CASCADE;
             DROP TABLE IF EXISTS sources CASCADE;
-            DROP TYPE IF EXISTS outbox_status_enum CASCADE;
             DROP TYPE IF EXISTS run_status_enum CASCADE;
             DROP TYPE IF EXISTS source_status_enum CASCADE;
             DROP TYPE IF EXISTS source_type_enum CASCADE;

@@ -4,9 +4,8 @@ Comprehensive end-to-end integration test.
 Tests the complete flow:
 1. Schedule triggers scraper
 2. Scraper fetches messages from Telegram (mocked)
-3. Messages are stored in outbox with status='pending'
-4. Outbox processor sends messages to SQS
-5. Messages are marked as 'sent'
+3. Messages are sent directly to SQS with retry logic
+4. Messages are tracked in sent_messages table for deduplication
 
 Also tests:
 - Idempotency (duplicate messages are skipped)
@@ -14,6 +13,7 @@ Also tests:
 - Error handling and retries
 """
 
+import asyncio
 import json
 import os
 import pytest
@@ -23,7 +23,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from telethon.tl.types import Message
 
 from scheduler import run_single_scrape
-from outbox_processor import OutboxProcessor
 from framework import database
 from framework.models import RunStatus
 
@@ -86,7 +85,7 @@ async def test_complete_flow_scraper_to_sqs(
     localstack_endpoint
 ):
     """
-    Test complete flow: Schedule → Scraper → Database → Outbox → SQS.
+    Test complete flow: Schedule → Scraper → SQS (direct send).
 
     This is the primary integration test that verifies the entire system works together.
     """
@@ -100,8 +99,13 @@ async def test_complete_flow_scraper_to_sqs(
         'config': sample_source['config']
     }
 
-    # === STEP 2: Run scraper (mocked Telegram API) ===
-    with patch.dict(os.environ, {'TELEGRAM_API_ID': '12345', 'TELEGRAM_API_HASH': 'test_hash'}):
+    # === STEP 2: Run scraper (mocked Telegram API) - sends directly to SQS ===
+    with patch.dict(os.environ, {
+        'TELEGRAM_API_ID': '12345',
+        'TELEGRAM_API_HASH': 'test_hash',
+        'SQS_QUEUE_URL': sqs_queue_url,
+        'AWS_ENDPOINT_URL': localstack_endpoint
+    }):
         with patch('scrapers.telegram_scraper.TelegramClient') as mock_telegram_class:
             mock_telegram_class.return_value = mock_telegram_client
 
@@ -119,15 +123,14 @@ async def test_complete_flow_scraper_to_sqs(
         assert run['status'] == RunStatus.COMPLETED.value
         assert run['fetched_count'] == 5
 
-        # Check messages are in outbox with status='pending'
-        outbox_entries = await conn.fetch(
-            "SELECT * FROM outbox WHERE source_id = $1 ORDER BY external_id",
+        # Check messages are tracked in sent_messages table
+        sent_entries = await conn.fetch(
+            "SELECT * FROM sent_messages WHERE source_id = $1 ORDER BY external_id",
             sample_source['id']
         )
-        assert len(outbox_entries) == 5
-        assert all(entry['status'] == 'pending' for entry in outbox_entries)
-        assert outbox_entries[0]['external_id'] == '5000'
-        assert outbox_entries[0]['text'].startswith('E2E test message 1')
+        assert len(sent_entries) == 5
+        assert sent_entries[0]['external_id'] == '5000'
+        assert all(entry['sent_at'] is not None for entry in sent_entries)
 
         # Check cursor was updated
         cursor = await database.get_cursor(db_pool, sample_source['id'])
@@ -141,13 +144,7 @@ async def test_complete_flow_scraper_to_sqs(
         )
         assert schedule['next_run_at'] > sample_schedule['next_run_at']
 
-    # === STEP 4: Run outbox processor ===
-    processor = OutboxProcessor(db_pool, sqs_queue_url, endpoint_url=localstack_endpoint)
-    sent_count = await processor.process_batch(batch_size=10)
-
-    assert sent_count == 5
-
-    # === STEP 5: Verify messages are in SQS ===
+    # === STEP 4: Verify messages are in SQS ===
     async def wait_for_sqs_messages(expected_count: int, timeout_seconds: int = 10):
         """Wait for messages to appear in SQS with timeout."""
         import asyncio
@@ -180,15 +177,6 @@ async def test_complete_flow_scraper_to_sqs(
     assert first_message_body['external_id'] == '5000'
     assert first_message_body['text'].startswith('E2E test message 1')
 
-    # === STEP 6: Verify outbox entries are marked as 'sent' ===
-    async with db_pool.acquire() as conn:
-        sent_entries = await conn.fetch(
-            "SELECT * FROM outbox WHERE source_id = $1 AND status = 'sent'",
-            sample_source['id']
-        )
-        assert len(sent_entries) == 5
-        assert all(entry['sent_at'] is not None for entry in sent_entries)
-
 
 @pytest.mark.asyncio
 async def test_idempotency_duplicate_messages_skipped(
@@ -197,9 +185,10 @@ async def test_idempotency_duplicate_messages_skipped(
     sample_schedule,
     mock_telegram_client,
     sqs_client,
-    sqs_queue_url
+    sqs_queue_url,
+    localstack_endpoint
 ):
-    """Test that running scraper twice doesn't create duplicate messages."""
+    """Test that running scraper twice doesn't send duplicate messages."""
     schedule_data = {
         'source_id': sample_source['id'],
         'schedule_id': sample_schedule['id'],
@@ -210,7 +199,12 @@ async def test_idempotency_duplicate_messages_skipped(
     }
 
     # First scrape
-    with patch.dict(os.environ, {'TELEGRAM_API_ID': '12345', 'TELEGRAM_API_HASH': 'test_hash'}):
+    with patch.dict(os.environ, {
+        'TELEGRAM_API_ID': '12345',
+        'TELEGRAM_API_HASH': 'test_hash',
+        'SQS_QUEUE_URL': sqs_queue_url,
+        'AWS_ENDPOINT_URL': localstack_endpoint
+    }):
         with patch('scrapers.telegram_scraper.TelegramClient') as mock_telegram_class:
             mock_telegram_class.return_value = mock_telegram_client
 
@@ -221,20 +215,25 @@ async def test_idempotency_duplicate_messages_skipped(
     await database.update_cursor(db_pool, sample_source['id'], {})
 
     # Second scrape (same messages)
-    with patch.dict(os.environ, {'TELEGRAM_API_ID': '12345', 'TELEGRAM_API_HASH': 'test_hash'}):
+    with patch.dict(os.environ, {
+        'TELEGRAM_API_ID': '12345',
+        'TELEGRAM_API_HASH': 'test_hash',
+        'SQS_QUEUE_URL': sqs_queue_url,
+        'AWS_ENDPOINT_URL': localstack_endpoint
+    }):
         with patch('scrapers.telegram_scraper.TelegramClient') as mock_telegram_class:
             mock_telegram_class.return_value = mock_telegram_client
 
             with patch('scrapers.telegram_scraper.TelegramScraper._find_message_id_by_date', return_value=5000):
                 await run_single_scrape(db_pool, schedule_data)
 
-    # Verify only 5 messages in outbox (no duplicates)
+    # Verify only 5 messages in sent_messages (no duplicates)
     async with db_pool.acquire() as conn:
-        outbox_count = await conn.fetchval(
-            "SELECT COUNT(*) FROM outbox WHERE source_id = $1",
+        sent_count = await conn.fetchval(
+            "SELECT COUNT(*) FROM sent_messages WHERE source_id = $1",
             sample_source['id']
         )
-        assert outbox_count == 5
+        assert sent_count == 5
 
         # But we should have 2 scrape runs
         run_count = await conn.fetchval(
@@ -243,12 +242,14 @@ async def test_idempotency_duplicate_messages_skipped(
         )
         assert run_count == 2
 
-        # Second run should have fetched_count=0 (all duplicates)
+        # Second run should have fetched_count=5 (scraped 5 messages from source)
+        # but sent_count in sent_messages should still be 5 (duplicates filtered)
         second_run = await conn.fetchrow(
             "SELECT * FROM scrape_runs WHERE source_id = $1 ORDER BY started_at DESC LIMIT 1",
             sample_source['id']
         )
-        assert second_run['fetched_count'] == 0
+        assert second_run['fetched_count'] == 5  # Scraped 5 from Telegram
+        assert second_run['status'] == 'completed'
 
 
 @pytest.mark.asyncio
@@ -256,7 +257,9 @@ async def test_resumability_cursor_management(
     db_pool,
     sample_source,
     sample_schedule,
-    mock_telegram_messages
+    mock_telegram_messages,
+    sqs_queue_url,
+    localstack_endpoint
 ):
     """Test that scraper resumes from cursor (only fetches new messages)."""
     # Set up cursor pointing to middle of messages
@@ -277,6 +280,7 @@ async def test_resumability_cursor_management(
     mock_channel = MagicMock()
     mock_channel.id = -1001234567890
     mock_channel.title = "Test Channel"
+    mock_channel.username = "test_channel"
     mock_client.get_entity = AsyncMock(return_value=mock_channel)
 
     async def mock_iter_messages(*args, **kwargs):
@@ -290,22 +294,127 @@ async def test_resumability_cursor_management(
     mock_client.disconnect = AsyncMock()
 
     # Run scrape
-    with patch.dict(os.environ, {'TELEGRAM_API_ID': '12345', 'TELEGRAM_API_HASH': 'test_hash'}):
+    with patch.dict(os.environ, {
+        'TELEGRAM_API_ID': '12345',
+        'TELEGRAM_API_HASH': 'test_hash',
+        'SQS_QUEUE_URL': sqs_queue_url,
+        'AWS_ENDPOINT_URL': localstack_endpoint
+    }):
         with patch('scrapers.telegram_scraper.TelegramClient') as mock_telegram_class:
             mock_telegram_class.return_value = mock_client
 
             await run_single_scrape(db_pool, schedule_data)
 
-    # Verify only messages after cursor were fetched
+    # Verify only messages after cursor were sent
     async with db_pool.acquire() as conn:
-        outbox_entries = await conn.fetch(
-            "SELECT * FROM outbox WHERE source_id = $1 ORDER BY external_id",
+        sent_entries = await conn.fetch(
+            "SELECT * FROM sent_messages WHERE source_id = $1 ORDER BY external_id",
             sample_source['id']
         )
         # Should only have messages 5003 and 5004 (2 messages after cursor)
-        assert len(outbox_entries) == 2
-        assert outbox_entries[0]['external_id'] == '5003'
-        assert outbox_entries[1]['external_id'] == '5004'
+        assert len(sent_entries) == 2
+        assert sent_entries[0]['external_id'] == '5003'
+        assert sent_entries[1]['external_id'] == '5004'
+
+
+@pytest.mark.asyncio
+async def test_batch_sending_large_message_set(
+    db_pool,
+    sample_source,
+    sample_schedule,
+    sqs_client,
+    sqs_queue_url,
+    localstack_endpoint
+):
+    """Test batch sending with >10 messages to verify SQS batching."""
+    # Create 25 mock messages to test batching (should be sent in 3 batches: 10+10+5)
+    messages = []
+    base_date = datetime(2025, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
+
+    for i in range(25):
+        msg = MagicMock(spec=Message)
+        msg.id = 6000 + i
+        msg.text = f"Batch test message {i + 1} with sufficient content length"
+        msg.date = base_date
+        msg.post_author = f"author_{i}" if i % 2 == 0 else None
+        msg.views = 100 * (i + 1)
+        msg.forwards = 10 * (i + 1)
+        msg.forward = None
+        msg.media = None
+        messages.append(msg)
+
+    # Create mock client
+    mock_client = AsyncMock()
+    mock_channel = MagicMock()
+    mock_channel.id = -1001234567890
+    mock_channel.title = "Batch Test Channel"
+    mock_channel.username = "batch_test"
+    mock_client.get_entity = AsyncMock(return_value=mock_channel)
+
+    async def mock_iter_messages(*args, **kwargs):
+        for msg in messages:
+            yield msg
+
+    mock_client.iter_messages = mock_iter_messages
+    mock_client.start = AsyncMock()
+    mock_client.disconnect = AsyncMock()
+
+    schedule_data = {
+        'source_id': sample_source['id'],
+        'schedule_id': sample_schedule['id'],
+        'source_type': sample_source['source_type'],
+        'source_identifier': sample_source['source_identifier'],
+        'interval_minutes': sample_schedule['interval_minutes'],
+        'config': sample_source['config']
+    }
+
+    # Run scrape
+    with patch.dict(os.environ, {
+        'TELEGRAM_API_ID': '12345',
+        'TELEGRAM_API_HASH': 'test_hash',
+        'SQS_QUEUE_URL': sqs_queue_url,
+        'AWS_ENDPOINT_URL': localstack_endpoint
+    }):
+        with patch('scrapers.telegram_scraper.TelegramClient') as mock_telegram_class:
+            mock_telegram_class.return_value = mock_client
+
+            with patch('scrapers.telegram_scraper.TelegramScraper._find_message_id_by_date', return_value=6000):
+                await run_single_scrape(db_pool, schedule_data)
+
+    # Verify all 25 messages were sent
+    async with db_pool.acquire() as conn:
+        sent_count = await conn.fetchval(
+            "SELECT COUNT(*) FROM sent_messages WHERE source_id = $1",
+            sample_source['id']
+        )
+        assert sent_count == 25
+
+        run = await conn.fetchrow(
+            "SELECT * FROM scrape_runs WHERE source_id = $1",
+            sample_source['id']
+        )
+        assert run['fetched_count'] == 25
+        assert run['status'] == 'completed'
+
+    # Verify messages in SQS (may take a moment)
+    import time
+    timeout = 10
+    start = time.time()
+    sqs_messages = []
+
+    while time.time() - start < timeout:
+        response = sqs_client.receive_message(
+            QueueUrl=sqs_queue_url,
+            MaxNumberOfMessages=10,
+            WaitTimeSeconds=1
+        )
+        if 'Messages' in response:
+            sqs_messages.extend(response['Messages'])
+            if len(sqs_messages) >= 25:
+                break
+        await asyncio.sleep(0.2)
+
+    assert len(sqs_messages) >= 25, f"Expected at least 25 messages in SQS, got {len(sqs_messages)}"
 
 
 @pytest.mark.asyncio
@@ -353,75 +462,3 @@ async def test_error_handling_scraper_failure(
             sample_schedule['id']
         )
         assert schedule['next_run_at'] > sample_schedule['next_run_at']
-
-
-@pytest.mark.asyncio
-async def test_outbox_retry_on_sqs_failure(
-    db_pool,
-    sample_source,
-    localstack_endpoint
-):
-    """Test that outbox processor retries failed SQS deliveries."""
-    # Insert message directly to outbox
-    now = datetime.now(timezone.utc)
-    async with db_pool.acquire() as conn:
-        run_id = await conn.fetchval("""
-            INSERT INTO scrape_runs (source_id, source_type, source_identifier, status)
-            VALUES ($1, 'telegram', 'test-channel', 'completed')
-            RETURNING id
-        """, sample_source['id'])
-
-        await conn.execute("""
-            INSERT INTO outbox (source_id, run_id, external_id, text, posted_at, status)
-            VALUES ($1, $2, 'test-001', 'Test message', $3, 'pending')
-        """, sample_source['id'], run_id, now)
-
-    # Create processor with invalid queue URL (will fail)
-    invalid_processor = OutboxProcessor(
-        db_pool,
-        "https://invalid-queue-url.example.com/000000000000/nonexistent",
-        endpoint_url=localstack_endpoint
-    )
-
-    # First attempt - should fail
-    sent_count = await invalid_processor.process_batch(batch_size=10)
-    assert sent_count == 0
-
-    # Verify message is marked as failed with retry count incremented
-    async with db_pool.acquire() as conn:
-        outbox_entry = await conn.fetchrow(
-            "SELECT * FROM outbox WHERE source_id = $1",
-            sample_source['id']
-        )
-        assert outbox_entry['status'] == 'failed'
-        assert outbox_entry['retry_count'] == 1
-        assert outbox_entry['last_error'] is not None
-
-    # Subsequent attempts should increment retry_count
-    sent_count = await invalid_processor.process_batch(batch_size=10)
-    assert sent_count == 0
-
-    async with db_pool.acquire() as conn:
-        outbox_entry = await conn.fetchrow(
-            "SELECT * FROM outbox WHERE source_id = $1",
-            sample_source['id']
-        )
-        assert outbox_entry['retry_count'] == 2
-
-    # After max_retries (default 3), message should not be retried
-    sent_count = await invalid_processor.process_batch(batch_size=10)
-    async with db_pool.acquire() as conn:
-        outbox_entry = await conn.fetchrow(
-            "SELECT * FROM outbox WHERE source_id = $1",
-            sample_source['id']
-        )
-        assert outbox_entry['retry_count'] == 3
-
-    # Next attempt should skip it (retry_count >= max_retries)
-    sent_count = await invalid_processor.process_batch(batch_size=10)
-    async with db_pool.acquire() as conn:
-        outbox_entry = await conn.fetchrow(
-            "SELECT * FROM outbox WHERE source_id = $1",
-            sample_source['id']
-        )
-        assert outbox_entry['retry_count'] == 3  # Should not increment further

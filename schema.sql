@@ -55,38 +55,11 @@ CREATE TABLE source_cursors (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Outbox: Single table for scraped messages and SQS delivery tracking
--- Combines message storage with delivery status for simplicity
-CREATE TYPE outbox_status_enum AS ENUM ('pending', 'processing', 'sent', 'failed');
-
-CREATE TABLE outbox (
-    id BIGSERIAL PRIMARY KEY,
+-- Message deduplication tracking (idempotency)
+CREATE TABLE sent_messages (
     source_id BIGINT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-    run_id BIGINT NOT NULL REFERENCES scrape_runs(id) ON DELETE CASCADE,
-
-    -- Message content
-    external_id TEXT NOT NULL,  -- Source-specific message ID (e.g., Telegram message ID)
-    text TEXT NOT NULL,
-    posted_at TIMESTAMPTZ NOT NULL,
-    author TEXT,
-    metadata JSONB NOT NULL DEFAULT '{}',  -- Source-specific metadata
-
-    -- Delivery tracking
-    status outbox_status_enum NOT NULL DEFAULT 'pending',
-    retry_count INT NOT NULL DEFAULT 0,
-    max_retries INT NOT NULL DEFAULT 3,
-    last_error TEXT,
-
-    -- Timestamps
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    processed_at TIMESTAMPTZ,
-    sent_at TIMESTAMPTZ,
-
-    -- Idempotency: ensure same message isn't scraped twice
-    UNIQUE(source_id, external_id)
+    external_id TEXT NOT NULL,
+    sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (source_id, external_id)
 );
-
-CREATE INDEX idx_outbox_status ON outbox(status, created_at) WHERE status IN ('pending', 'failed');
-CREATE INDEX idx_outbox_source ON outbox(source_id, posted_at DESC);
-CREATE INDEX idx_outbox_run ON outbox(run_id);
-CREATE INDEX idx_outbox_posted_at ON outbox(posted_at);
+CREATE INDEX idx_sent_messages_sent_at ON sent_messages(sent_at);
